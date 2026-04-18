@@ -150,6 +150,12 @@ class VerifyResponse(BaseModel):
     # ── Commodity context ──────────────────────────────────────────────────────
     commodity: Optional[str] = None
 
+    # ── Data source ────────────────────────────────────────────────────────────
+    data_source: Optional[str] = Field(
+        default=None,
+        description="'local_tiles' when challenge S3 data was used, 'gee' for live GEE acquisition.",
+    )
+
     # ── JRC EU CropMap V1 (EUCROPMAP) ─────────────────────────────────────────
     # EU-only, 10 m resolution, 2018 + 2022 epochs.
     # Confirms pre-existing agricultural land use vs. post-EUDR forest conversion.

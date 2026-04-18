@@ -2,8 +2,9 @@
 OpenCV-based preprocessing pipeline.
 
 Converts raw GEE numpy arrays → PyTorch tensors for Prithvi-100M,
-and computes NDVI, SAR difference, and change-visualisation artefacts
-that feed both the AI engine and the PDF report.
+and computes spectral indices (NDVI, NBR, EVI, NDMI) at native resolution.
+The weighted combination of all four index changes is used as the physics
+prior signal in the change detector.
 
 Band order expected (Sentinel-2):
   [0] B2  Blue   490 nm
@@ -12,6 +13,16 @@ Band order expected (Sentinel-2):
   [3] B8A NIR    865 nm  ← narrow NIR (not B08)
   [4] B11 SWIR1  1610 nm
   [5] B12 SWIR2  2190 nm
+
+Spectral indices
+----------------
+  NDVI = (NIR - Red)   / (NIR + Red)          vegetation greenness
+  NBR  = (NIR - SWIR2) / (NIR + SWIR2)        burn / canopy loss sensitivity
+  EVI  = 2.5 × (NIR-Red) / (NIR+6Red-7.5Blue+1)  dense canopy, reduced saturation
+  NDMI = (NIR - SWIR1) / (NIR + SWIR1)        canopy moisture stress
+
+Combined change score (passed to model as physics prior):
+  spectral_change = 0.35×NDVI_Δ + 0.35×NBR_Δ + 0.15×NDMI_Δ + 0.15×EVI_Δ
 """
 from __future__ import annotations
 
@@ -30,9 +41,19 @@ logger = logging.getLogger(__name__)
 PRITHVI_INPUT_SIZE: int = 224
 S2_SCALE: float = 10_000.0
 
-# Band indices in the Sentinel-2 array
-IDX_RED = 2
-IDX_NIR = 3
+# Band indices in the 6-band Sentinel-2 array
+IDX_BLUE  = 0   # B2  490 nm
+IDX_RED   = 2   # B4  665 nm
+IDX_NIR   = 3   # B8A 865 nm
+IDX_SWIR1 = 4   # B11 1610 nm
+IDX_SWIR2 = 5   # B12 2190 nm
+
+# Weights for the combined spectral-change physics prior
+# NDVI + NBR are highest — most sensitive to forest canopy loss
+_W_NDVI = 0.35
+_W_NBR  = 0.35
+_W_NDMI = 0.15
+_W_EVI  = 0.15
 
 
 @dataclass
@@ -41,10 +62,14 @@ class PreprocessedData:
 
     t1_tensor: torch.Tensor           # [1, C, 224, 224] baseline  (Prithvi input)
     t2_tensor: torch.Tensor           # [1, C, 224, 224] current   (Prithvi input)
-    diff_visualization: np.ndarray    # [224, 224, 3]  uint8 BGR enhanced diff map
-    ndvi_baseline: np.ndarray         # [H, W] float32 NDVI of baseline
-    ndvi_current: np.ndarray          # [H, W] float32 NDVI of current
-    ndvi_change: np.ndarray           # [H, W] float32 NDVI delta (current - baseline)
+    diff_visualization: np.ndarray    # [224, 672, 3]  uint8 BGR 3-panel diff map
+    # Individual spectral index changes (current − baseline) at native resolution
+    ndvi_change: np.ndarray           # [H, W] float32 — vegetation greenness
+    nbr_change:  np.ndarray           # [H, W] float32 — burn / canopy loss
+    evi_change:  np.ndarray           # [H, W] float32 — dense canopy EVI
+    ndmi_change: np.ndarray           # [H, W] float32 — canopy moisture
+    # Weighted combination — this is what the model uses as the physics prior
+    spectral_change: np.ndarray       # [H, W] float32 — 0.35×NDVI+0.35×NBR+0.15×NDMI+0.15×EVI
     sar_diff: Optional[np.ndarray]    # [H, W] float32 SAR VV difference (or None)
     original_shape: tuple[int, int]   # (H, W) before resize
 
@@ -96,13 +121,46 @@ class GeospatialPreprocessor:
         t1 = self._to_tensor(baseline)
         t2 = self._to_tensor(current)
 
+        # ── Spectral indices at native resolution ─────────────────────────────
+        ndvi_change = self._ndvi(current)  - self._ndvi(baseline)
+        nbr_change  = self._nbr(current)   - self._nbr(baseline)
+        evi_change  = self._evi(current)   - self._evi(baseline)
+        ndmi_change = self._ndmi(current)  - self._ndmi(baseline)
+
+        # Weighted combination — used as the physics prior in the change detector
+        spectral_change = (
+            _W_NDVI * ndvi_change +
+            _W_NBR  * nbr_change  +
+            _W_NDMI * ndmi_change +
+            _W_EVI  * evi_change
+        ).astype(np.float32)
+
+        # Water mask: pixels with persistently negative NDVI in BOTH baseline
+        # and current are permanent water / bare soil — suppress them so the
+        # model never flags rivers or ocean as deforested.
         ndvi_b = self._ndvi(baseline)
         ndvi_c = self._ndvi(current)
-        ndvi_change = ndvi_c - ndvi_b
+        water_mask = (ndvi_b < -0.1) & (ndvi_c < -0.1)
+        spectral_change[water_mask] = 0.0
 
         sar_diff: Optional[np.ndarray] = None
         if sar_baseline is not None and sar_current is not None:
+            sar_baseline = self._denoise_sar(sar_baseline)
+            sar_current  = self._denoise_sar(sar_current)
             sar_diff = self._sar_difference(sar_baseline, sar_current)
+
+            # Blend SAR VV change into the physics prior (70% optical, 30% SAR).
+            # VV backscatter drops when forest is cleared — same negative sign as
+            # spectral indices, so we can add them directly after normalisation.
+            sar_norm = np.clip(sar_diff / 10.0, -1.0, 1.0).astype(np.float32)
+            if sar_norm.shape != spectral_change.shape:
+                sar_norm = cv2.resize(
+                    sar_norm,
+                    (spectral_change.shape[1], spectral_change.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            spectral_change = (0.70 * spectral_change + 0.30 * sar_norm).astype(np.float32)
+            logger.debug("SAR VV blended into spectral_change (70%% optical + 30%% SAR)")
 
         diff_vis = self._diff_visualization(baseline, current, ndvi_change)
 
@@ -110,9 +168,11 @@ class GeospatialPreprocessor:
             t1_tensor=t1,
             t2_tensor=t2,
             diff_visualization=diff_vis,
-            ndvi_baseline=ndvi_b,
-            ndvi_current=ndvi_c,
             ndvi_change=ndvi_change,
+            nbr_change=nbr_change,
+            evi_change=evi_change,
+            ndmi_change=ndmi_change,
+            spectral_change=spectral_change,
             sar_diff=sar_diff,
             original_shape=(baseline.shape[0], baseline.shape[1]),
         )
@@ -138,6 +198,46 @@ class GeospatialPreprocessor:
             ndvi = np.where(denominator > 0, (nir - red) / denominator, 0.0)
         return ndvi.astype(np.float32)
 
+    @staticmethod
+    def _nbr(arr: np.ndarray) -> np.ndarray:
+        """NBR = (NIR - SWIR2) / (NIR + SWIR2)  ∈ [-1, 1].
+        Highly sensitive to canopy loss and burn scars."""
+        nir  = arr[:, :, IDX_NIR].astype(np.float32)
+        swir2 = arr[:, :, IDX_SWIR2].astype(np.float32)
+        if nir.max() > 2.0 or swir2.max() > 2.0:
+            nir /= S2_SCALE; swir2 /= S2_SCALE
+        denom = nir + swir2
+        with np.errstate(invalid="ignore", divide="ignore"):
+            nbr = np.where(denom > 0, (nir - swir2) / denom, 0.0)
+        return nbr.astype(np.float32)
+
+    @staticmethod
+    def _evi(arr: np.ndarray) -> np.ndarray:
+        """EVI = 2.5 × (NIR-Red) / (NIR + 6×Red - 7.5×Blue + 1)  ∈ [-1, ~2].
+        Reduces saturation in dense canopy; more sensitive than NDVI in high-biomass areas."""
+        blue = arr[:, :, IDX_BLUE].astype(np.float32)
+        red  = arr[:, :, IDX_RED].astype(np.float32)
+        nir  = arr[:, :, IDX_NIR].astype(np.float32)
+        if nir.max() > 2.0:
+            blue /= S2_SCALE; red /= S2_SCALE; nir /= S2_SCALE
+        denom = nir + 6.0 * red - 7.5 * blue + 1.0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            evi = np.where(np.abs(denom) > 1e-6, 2.5 * (nir - red) / denom, 0.0)
+        return np.clip(evi, -1.0, 2.0).astype(np.float32)
+
+    @staticmethod
+    def _ndmi(arr: np.ndarray) -> np.ndarray:
+        """NDMI = (NIR - SWIR1) / (NIR + SWIR1)  ∈ [-1, 1].
+        Canopy moisture content — drops when trees are stressed or removed."""
+        nir   = arr[:, :, IDX_NIR].astype(np.float32)
+        swir1 = arr[:, :, IDX_SWIR1].astype(np.float32)
+        if nir.max() > 2.0 or swir1.max() > 2.0:
+            nir /= S2_SCALE; swir1 /= S2_SCALE
+        denom = nir + swir1
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ndmi = np.where(denom > 0, (nir - swir1) / denom, 0.0)
+        return ndmi.astype(np.float32)
+
     # ── SAR difference ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -158,9 +258,10 @@ class GeospatialPreprocessor:
     # ── Tensor conversion ─────────────────────────────────────────────────────
 
     def _to_tensor(self, arr: np.ndarray) -> torch.Tensor:
-        """Normalise, resize, and convert [H, W, C] → [1, C, H, W]."""
+        """Normalise, denoise, resize, and convert [H, W, C] → [1, C, H, W]."""
         normed = self._normalize(arr)
-        resized = cv2.resize(normed, (self.target_size, self.target_size),
+        denoised = self._denoise_s2(normed)
+        resized = cv2.resize(denoised, (self.target_size, self.target_size),
                              interpolation=cv2.INTER_LINEAR)
         tensor = torch.from_numpy(resized).permute(2, 0, 1).unsqueeze(0)
         return tensor.float().to(self.device)
@@ -171,6 +272,47 @@ class GeospatialPreprocessor:
         if clean.max() > 10.0:
             clean = clean / S2_SCALE
         return np.clip(clean, 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def _denoise_s2(arr: np.ndarray) -> np.ndarray:
+        """
+        Remove sensor and atmospheric noise from a normalised S2 image [H, W, C].
+
+        Uses a bilateral filter per band:
+          - Smooths flat regions (noise removal)
+          - Preserves sharp edges (forest boundaries stay crisp)
+
+        Parameters: d=5 (neighbourhood diameter), sigmaColor=0.05, sigmaSpace=5
+        These are conservative — enough to suppress noise without blurring
+        real deforestation boundaries.
+        """
+        out = np.empty_like(arr)
+        for c in range(arr.shape[2]):
+            band = arr[:, :, c]
+            # bilateralFilter requires float32 in [0,1]
+            out[:, :, c] = cv2.bilateralFilter(
+                band.astype(np.float32),
+                d=5,             # pixel neighbourhood diameter
+                sigmaColor=0.05, # how much colour difference is smoothed (0.05 = tight)
+                sigmaSpace=5,    # spatial extent of smoothing (pixels)
+            )
+        return out
+
+    @staticmethod
+    def _denoise_sar(arr: np.ndarray) -> np.ndarray:
+        """
+        Remove SAR speckle noise from a [H, W, C] SAR array.
+
+        Median filter is the standard for SAR speckle — it eliminates
+        salt-and-pepper speckle while preserving forest/non-forest boundaries.
+        Kernel size 3×3 is a conservative choice that avoids over-smoothing.
+        """
+        out = np.empty_like(arr)
+        for c in range(arr.shape[2]):
+            out[:, :, c] = cv2.medianBlur(
+                arr[:, :, c].astype(np.float32), ksize=3
+            )
+        return out
 
     # ── Visualisation ─────────────────────────────────────────────────────────
 

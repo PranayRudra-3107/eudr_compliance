@@ -41,7 +41,20 @@ def get_system() -> EUDRComplianceSystem:
     """Return the lazily initialised EUDRComplianceSystem singleton."""
     global _system
     if _system is None:
-        _system = EUDRComplianceSystem(lazy_load=True)
+        local_dir = settings.local_data_dir
+        aef_dim   = settings.aef_embed_dim if local_dir else 0
+        if local_dir:
+            logger.info(
+                "Local tile data detected at %s — using S3 data + AlphaEarth (aef_dim=%d)",
+                local_dir, aef_dim,
+            )
+        else:
+            logger.info("No local tile data found — using GEE live acquisition")
+        _system = EUDRComplianceSystem(
+            lazy_load=True,
+            local_data_dir=local_dir,
+            aef_embed_dim=aef_dim,
+        )
     return _system
 
 

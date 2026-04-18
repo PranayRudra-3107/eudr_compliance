@@ -67,9 +67,8 @@ async def verify(request: VerifyRequest, background_tasks: BackgroundTasks) -> V
         filename = Path(result.pdf_path).name
         pdf_url = f"/api/v1/reports/{filename}"
 
-    # Extract WRI driver context from metadata (populated by SatelliteDataAcquisition)
-    # metadata["wri_driver"] is a string label (e.g. "Permanent agriculture")
     meta = result.metadata or {}
+    data_source = meta.get("data_source", "gee")
     wri_driver_label  = meta.get("wri_driver") if isinstance(meta.get("wri_driver"), str) else None
     wri_driver_class  = meta.get("wri_driver_class")
     is_eudr_driver    = meta.get("is_eudr_driver")
@@ -133,6 +132,7 @@ async def verify(request: VerifyRequest, background_tasks: BackgroundTasks) -> V
         council_narrative=result.council.narrative if result.council else None,
         # Commodity context
         commodity=request.commodity,
+        data_source=data_source,
         # JRC EUCROPMAP V1
         crop_class_2018=crop_class_2018,
         crop_label_2018=crop_label_2018,

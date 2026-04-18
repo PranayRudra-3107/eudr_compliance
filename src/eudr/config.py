@@ -86,11 +86,36 @@ class Settings(BaseSettings):
     api_port: int = Field(default=8000)
     log_level: str = Field(default="INFO")
 
+    # ── Local challenge data ───────────────────────────────────────────────────
+    local_data_dir: Optional[Path] = Field(
+        default=None,
+        description=(
+            "Root directory of the downloaded osapiens Makeathon challenge dataset "
+            "(contains sentinel-2/, sentinel-1/, aef-embeddings/, labels/, metadata/). "
+            "When set, local tiles are used as the primary data source and "
+            "AlphaEarth Foundation embeddings (AEF) are enabled automatically. "
+            "Set via LOCAL_DATA_DIR env var or leave unset to use GEE only."
+        ),
+    )
+    aef_embed_dim: int = Field(
+        default=64,
+        description="AlphaEarth embedding dimensionality. 0 = disable AEF fusion.",
+    )
+
     # ── Output ────────────────────────────────────────────────────────────────
     report_output_dir: Path = Field(default=Path("./reports"))
 
     def model_post_init(self, __context: object) -> None:  # noqa: ANN001
         self.report_output_dir.mkdir(parents=True, exist_ok=True)
+        # Auto-detect local challenge data if not explicitly configured
+        if self.local_data_dir is None:
+            for candidate in (
+                Path("./data/makeathon-challenge"),
+                Path("./data"),
+            ):
+                if (candidate / "sentinel-2").exists():
+                    object.__setattr__(self, "local_data_dir", candidate)
+                    break
 
     def require_gee(self) -> str:
         """Return the GEE project ID, raising a clear error if not configured."""

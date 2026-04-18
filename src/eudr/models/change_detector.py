@@ -52,6 +52,10 @@ logger = logging.getLogger(__name__)
 # Prithvi-100M hidden dimension
 HIDDEN_DIM: int = 768
 
+# AlphaEarth Foundation embedding projected dimension.
+# AEF embeddings (D-band TIFs) are projected to this size before concatenation.
+AEF_PROJ_DIM: int = 128
+
 # Canonical Prithvi input resolution
 _PRITHVI_IMG_SIZE: int = 224
 
@@ -79,13 +83,67 @@ _S2_STD  = [1281.53, 1270.03, 1399.48, 1368.34, 1291.68, 1154.51]
 class ChangeDetectionOutput:
     """Raw output from a single forward pass."""
 
-    change_map: torch.Tensor  # [B, 1, H, W] probabilities in [0, 1]
+    change_map: torch.Tensor              # [B, 1, H, W] probabilities in [0, 1]
+    uncertainty_map: Optional[torch.Tensor] = None  # [B, 1, H, W] std across MC passes, or None
+
+
+class _AEFEmbeddingFusion(nn.Module):
+    """
+    Projects AlphaEarth Foundation (AEF) embedding difference to a fixed-size
+    feature map that can be concatenated with the Prithvi change features.
+
+    Architecture
+    ------------
+    aef_t1 [B, D, H, W]  ──┐
+                             ├── diff [B, D, H, W] → project → [B, AEF_PROJ_DIM, H, W]
+    aef_t2 [B, D, H, W]  ──┘
+
+    The difference (t2 - t1) captures what changed in the embedding space
+    between the baseline and current epochs.  A 1×1 Conv reduces D → AEF_PROJ_DIM,
+    then a spatial attention gate highlights the most change-informative pixels.
+    """
+
+    def __init__(self, embed_dim: int, proj_dim: int = AEF_PROJ_DIM) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(embed_dim, proj_dim, kernel_size=1, bias=False),
+            nn.BatchNorm2d(proj_dim),
+            nn.ReLU(inplace=True),
+        )
+        # Spatial attention: compress to 1 channel, sigmoid → weight map
+        self.attn = nn.Sequential(
+            nn.Conv2d(proj_dim, 1, kernel_size=1, bias=False),
+            nn.Sigmoid(),
+        )
+
+    def forward(
+        self,
+        aef_t1: torch.Tensor,
+        aef_t2: torch.Tensor,
+        target_size: Optional[tuple[int, int]] = None,
+    ) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        aef_t1, aef_t2: [B, D, H, W]  AEF embedding tensors.
+        target_size:    (H', W') to resize the output to (Prithvi patch grid size).
+
+        Returns [B, AEF_PROJ_DIM, H', W']
+        """
+        diff = aef_t2 - aef_t1          # [B, D, H, W]
+        feat = self.proj(diff)           # [B, proj_dim, H, W]
+        weight = self.attn(feat)         # [B, 1, H, W]
+        feat = feat * weight             # attended feature map
+
+        if target_size is not None and feat.shape[-2:] != target_size:
+            feat = F.interpolate(feat, size=target_size, mode="bilinear", align_corners=False)
+        return feat
 
 
 class _ChangeHead(nn.Sequential):
     """
     Lightweight CNN head that consumes concatenated Prithvi features
-    and produces a per-pixel change-probability map.
+    (+ optional AEF fusion) and produces a per-pixel change-probability map.
     """
 
     def __init__(self, in_channels: int = HIDDEN_DIM * 2) -> None:
@@ -104,20 +162,31 @@ class _ChangeHead(nn.Sequential):
 
 class PrithviChangeDetector(nn.Module):
     """
-    Siamese change-detection model using the Prithvi-100M backbone.
+    Siamese change-detection model using the Prithvi-100M backbone,
+    with optional AlphaEarth Foundation (AEF) embedding fusion.
 
     Parameters
     ----------
     freeze_backbone:
         Freeze all backbone parameters (inference-only mode).
         Set to False only after calling ``apply_lora()``.
+    aef_embed_dim:
+        Embedding dimensionality of the AlphaEarth Foundation TIFs
+        (number of bands in the aef-embeddings/*.tif files).
+        Set to 0 (default) to disable AEF fusion — the model then behaves
+        identically to the original GEE-only pipeline.
+        When >0, the model expects ``aef_t1`` and ``aef_t2`` tensors in ``forward()``.
     """
 
     # Whether the loaded backbone is the real Prithvi encoder (True)
     # or the ViT-Base fallback (False).
     _is_prithvi: bool = False
 
-    def __init__(self, freeze_backbone: bool = True) -> None:
+    def __init__(
+        self,
+        freeze_backbone: bool = True,
+        aef_embed_dim: int = 0,
+    ) -> None:
         super().__init__()
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -130,7 +199,22 @@ class PrithviChangeDetector(nn.Module):
             logger.info("Backbone frozen (inference mode).")
 
         hidden_dim = _PRITHVI_CFG["embed_dim"] if self._is_prithvi else HIDDEN_DIM
-        self.change_head = _ChangeHead(in_channels=hidden_dim * 2).to(device)
+
+        # AlphaEarth embedding fusion (optional)
+        self._aef_enabled = aef_embed_dim > 0
+        if self._aef_enabled:
+            self.aef_fusion = _AEFEmbeddingFusion(aef_embed_dim, AEF_PROJ_DIM).to(device)
+            change_head_in = hidden_dim * 2 + AEF_PROJ_DIM
+            logger.info(
+                "AlphaEarth embedding fusion enabled: embed_dim=%d → proj_dim=%d  "
+                "change_head input: %d",
+                aef_embed_dim, AEF_PROJ_DIM, change_head_in,
+            )
+        else:
+            self.aef_fusion = None
+            change_head_in = hidden_dim * 2
+
+        self.change_head = _ChangeHead(in_channels=change_head_in).to(device)
         self._device = device
         self._hidden_dim = hidden_dim
 
@@ -141,16 +225,24 @@ class PrithviChangeDetector(nn.Module):
         x_t1: torch.Tensor,
         x_t2: torch.Tensor,
         ndvi_change: Optional[np.ndarray] = None,
+        aef_t1: Optional[torch.Tensor] = None,
+        aef_t2: Optional[torch.Tensor] = None,
     ) -> ChangeDetectionOutput:
         """
         Parameters
         ----------
         x_t1, x_t2:
-            Float tensors [B, C, H, W] on the same device as the model.
+            Sentinel-2 float tensors [B, C, H, W] on the same device as the model.
         ndvi_change:
             Optional [H, W] float32 array of NDVI change (current - baseline).
             When provided, the output is a 10/90 blend of ViT output and an
             NDVI-derived physics prior.
+        aef_t1, aef_t2:
+            Optional AlphaEarth Foundation embedding tensors [B, D, H, W].
+            When provided (and model was built with aef_embed_dim > 0), the
+            embedding difference is projected and fused with the Prithvi features
+            before the change head, giving the model access to the pre-trained
+            AlphaEarth feature space as a third signal alongside Sentinel data.
 
         Returns
         -------
@@ -160,7 +252,18 @@ class PrithviChangeDetector(nn.Module):
             with torch.cuda.amp.autocast(enabled=self._device.type == "cuda"):
                 feat_t1 = self._extract_features(x_t1)
                 feat_t2 = self._extract_features(x_t2)
-                combined = torch.cat([feat_t1, feat_t2], dim=1)
+                combined = torch.cat([feat_t1, feat_t2], dim=1)  # [B, 2D, 14, 14]
+
+                # ── AlphaEarth embedding fusion (optional) ────────────────────
+                if self._aef_enabled and aef_t1 is not None and aef_t2 is not None:
+                    patch_size = combined.shape[-2:]   # (14, 14) — Prithvi patch grid
+                    aef_feat = self.aef_fusion(aef_t1, aef_t2, target_size=patch_size)
+                    combined = torch.cat([combined, aef_feat], dim=1)  # [B, 2D+128, 14, 14]
+                    logger.debug(
+                        "AEF fusion applied: Prithvi features %s + AEF features %s → combined %s",
+                        (feat_t1.shape[1] * 2,), (aef_feat.shape[1],), (combined.shape[1],),
+                    )
+
                 vit_map = self.change_head(combined)
 
             if ndvi_change is not None:
@@ -168,10 +271,12 @@ class PrithviChangeDetector(nn.Module):
                 H, W = ndvi_prior.shape[-2], ndvi_prior.shape[-1]
                 vit_up = F.interpolate(vit_map, size=(H, W), mode="bilinear", align_corners=False)
                 # 10% ViT + 90% NDVI physics prior at full resolution.
+                # When AEF is available the ViT component is richer, but the 90/10
+                # physics blend is retained — NDVI is still the most interpretable signal.
                 change_map = 0.10 * vit_up + 0.90 * ndvi_prior
                 logger.debug(
                     "NDVI-ViT hybrid active: 90%% NDVI physics prior + 10%% ViT output "
-                    "(full-res %dx%d)", H, W,
+                    "(full-res %dx%d, AEF=%s)", H, W, aef_t1 is not None,
                 )
             else:
                 change_map = vit_map
@@ -199,6 +304,61 @@ class PrithviChangeDetector(nn.Module):
         prior = torch.sigmoid(-ndvi_t * 10.0 - 1.5)
         return prior.unsqueeze(0).unsqueeze(0).clamp(0.0, 1.0)  # [1, 1, H, W]
 
+    def predict_with_uncertainty(
+        self,
+        x_t1: torch.Tensor,
+        x_t2: torch.Tensor,
+        n_passes: int = 20,
+        ndvi_change: Optional[np.ndarray] = None,
+        aef_t1: Optional[torch.Tensor] = None,
+        aef_t2: Optional[torch.Tensor] = None,
+    ) -> ChangeDetectionOutput:
+        """
+        Monte Carlo Dropout inference: run N stochastic forward passes with
+        dropout active, then return the mean probability map and pixel-wise
+        standard deviation as an epistemic uncertainty estimate.
+
+        High std (~0.2+) means the model is uncertain about that pixel —
+        useful for flagging borderline deforestation detections and for
+        generating a richer confidence score than a raw probability mean.
+
+        Parameters
+        ----------
+        n_passes:
+            Number of stochastic forward passes (20 is a good balance of
+            accuracy vs speed; 10 is fast, 50 is more precise).
+
+        Returns
+        -------
+        ChangeDetectionOutput with both change_map (mean) and uncertainty_map (std).
+        """
+        # Enable dropout layers while keeping backbone frozen
+        self.change_head.train()
+        if self._aef_enabled and self.aef_fusion is not None:
+            self.aef_fusion.train()
+
+        samples: list[torch.Tensor] = []
+        with torch.no_grad():
+            for _ in range(n_passes):
+                out = self.forward(x_t1, x_t2, ndvi_change=ndvi_change,
+                                   aef_t1=aef_t1, aef_t2=aef_t2)
+                samples.append(out.change_map)
+
+        # Restore eval mode
+        self.change_head.eval()
+        if self._aef_enabled and self.aef_fusion is not None:
+            self.aef_fusion.eval()
+
+        stacked = torch.stack(samples, dim=0)      # [N, B, 1, H, W]
+        mean_map = stacked.mean(dim=0)             # [B, 1, H, W]
+        std_map  = stacked.std(dim=0)              # [B, 1, H, W]
+
+        logger.debug(
+            "MC Dropout (%d passes): mean=%.3f  std=%.3f",
+            n_passes, float(mean_map.mean()), float(std_map.mean()),
+        )
+        return ChangeDetectionOutput(change_map=mean_map, uncertainty_map=std_map)
+
     def apply_lora(self) -> None:
         """
         Apply LoRA adapters to the backbone for parameter-efficient fine-tuning.
@@ -215,7 +375,7 @@ class PrithviChangeDetector(nn.Module):
         lora_config = LoraConfig(
             r=16,
             lora_alpha=32,
-            target_modules=["query", "value"],
+            target_modules=["qkv", "proj"],
             lora_dropout=0.05,
             bias="none",
             task_type="FEATURE_EXTRACTION",

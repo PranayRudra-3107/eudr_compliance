@@ -1,28 +1,31 @@
 """
-LoRA fine-tuning of PrithviChangeDetector on Hansen Global Forest Change labels.
+LoRA fine-tuning of PrithviChangeDetector.
 
-The Hansen dataset (UMD/hansen/global_forest_change_2023_v1_11) provides:
-  - ``lossyear``: year of forest loss 2001–2023 (0 = no loss)
-  - ``loss``:     binary loss mask
+Two training paths are supported:
 
-We use Hansen as weak supervision: any pixel with loss year 2021-2023
-(post-EUDR cutoff) is labelled "changed"; pixels with no loss are "unchanged".
-This gives a free, globally consistent label set.
+1. Local tiles (recommended) — uses the downloaded S3 challenge data with
+   GLAD-L / RADD weak labels:
 
-Usage
------
-    from eudr.models.fine_tuning import FineTuner
-    from eudr.models.change_detector import PrithviChangeDetector
+       from eudr.models.fine_tuning import FineTuner
+       from eudr.models.change_detector import PrithviChangeDetector
 
-    model = PrithviChangeDetector(freeze_backbone=False)
-    model.apply_lora()
+       model = PrithviChangeDetector(freeze_backbone=False)
+       model.apply_lora()
 
-    tuner = FineTuner(model)
-    tuner.run(
-        polygons=[polygon1, polygon2, ...],   # GeoJSONPolygon list
-        epochs=5,
-        output_path="checkpoints/prithvi_eudr.pt",
-    )
+       tuner = FineTuner(model)
+       tuner.run_local(
+           data_dir="./data/makeathon-challenge",
+           epochs=10,
+           output_path="checkpoints/prithvi_eudr_local.pt",
+       )
+
+2. GEE / Hansen labels (requires earthengine-api + auth):
+
+       tuner.run(
+           polygons=[polygon1, polygon2, ...],
+           epochs=5,
+           output_path="checkpoints/prithvi_eudr.pt",
+       )
 """
 from __future__ import annotations
 
@@ -79,9 +82,9 @@ class HansenPatchDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         baseline, current, mask = self.patches[idx]
         proc = self.preprocessor.prepare(baseline, current)
-        # mask: [H, W] → [1, 1, H, W]  (binary float)
-        label = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0).unsqueeze(0)
-        return proc.t1_tensor.squeeze(0), proc.t2_tensor.squeeze(0), label.squeeze(0)
+        # mask: [H, W] → [1, H, W]  (binary float, matches LocalTileDataset output)
+        label = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0)
+        return proc.t1_tensor.squeeze(0), proc.t2_tensor.squeeze(0), label
 
 
 class FineTuner:
@@ -110,8 +113,30 @@ class FineTuner:
                 "No trainable parameters found. Call model.apply_lora() before FineTuner."
             )
         self.optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=1e-4)
-        # Weighted BCE to handle class imbalance (forest loss pixels are rare)
-        self.criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([10.0]).to(self.device))
+        # Combined BCE + Dice loss:
+        # BCE handles pixel-level class imbalance (pos_weight=10 for rare deforestation pixels)
+        # Dice directly optimises IoU — the competition metric
+        # 50/50 blend gets the best of both
+        _bce = nn.BCELoss()
+        _pos_weight = torch.tensor([10.0]).to(self.device)
+
+        def _dice_loss(pred: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
+            p = pred.view(-1)
+            t = target.view(-1)
+            intersection = (p * t).sum()
+            return 1.0 - (2.0 * intersection + smooth) / (p.sum() + t.sum() + smooth)
+
+        def _combined_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+            # pred already passed through Sigmoid in change head → use BCELoss (not WithLogits)
+            # Apply pos_weight manually for the BCE term
+            bce = -(
+                _pos_weight * target * torch.log(pred + 1e-6)
+                + (1 - target) * torch.log(1 - pred + 1e-6)
+            ).mean()
+            dice = _dice_loss(pred, target)
+            return 0.5 * bce + 0.5 * dice
+
+        self.criterion = _combined_loss
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -176,6 +201,74 @@ class FineTuner:
         model.load_state_dict(state["model_state_dict"], strict=False)
         logger.info("Loaded checkpoint from %s", checkpoint_path)
 
+    def run_local(
+        self,
+        data_dir: str | Path = "./data/makeathon-challenge",
+        label_sources: tuple[str, ...] = ("radd", "gladl", "glads2"),
+        baseline_year: int = 2020,
+        current_year: int = 2023,
+        patch_size: int = 256,
+        patches_per_tile: int = 16,
+        epochs: int = 10,
+        batch_size: int = 4,
+        output_path: Optional[Path] = None,
+    ) -> Path:
+        """
+        Fine-tune using the locally downloaded S3 challenge data.
+
+        Builds a LocalTileDataset from the 16 train tiles and their
+        GLAD-L / RADD weak labels, then runs the standard training loop.
+
+        Parameters
+        ----------
+        data_dir:
+            Root of the downloaded dataset (contains sentinel-2/, labels/, …).
+        label_sources:
+            Alert sources to union into the binary label ("radd", "gladl", "glads2").
+        baseline_year / current_year:
+            Years to use as the pre/post-EUDR S2 composites.
+        patch_size:
+            Native-resolution crop size before resizing to 224.  512 gives
+            each patch ~5 km of real-world context.
+        patches_per_tile:
+            Number of random crops per tile per epoch.
+        epochs:
+            Training epochs.
+        batch_size:
+            Patches per gradient step.
+        output_path:
+            Checkpoint destination.  Defaults to checkpoints/prithvi_eudr_local.pt.
+        """
+        from eudr.training.dataset import LocalTileDataset
+
+        logger.info("Building LocalTileDataset from %s …", data_dir)
+        dataset = LocalTileDataset(
+            data_dir=data_dir,
+            label_sources=label_sources,
+            baseline_year=baseline_year,
+            current_year=current_year,
+            patch_size=patch_size,
+            patches_per_tile=patches_per_tile,
+            augment=True,
+        )
+
+        stats = dataset.label_stats()
+        logger.info("Label stats (deforestation %% per tile):")
+        for tid, pct in sorted(stats.items(), key=lambda x: -x[1]):
+            logger.info("  %s: %.2f%%", tid, pct)
+
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
+
+        logger.info("Fine-tuning for %d epochs on %d samples …", epochs, len(dataset))
+        self.model.train()
+        for epoch in range(1, epochs + 1):
+            epoch_loss = self._train_epoch(loader, epoch)
+            logger.info("  Epoch %d/%d — loss: %.4f", epoch, epochs, epoch_loss)
+
+        checkpoint_path = self._save(output_path or Path("checkpoints/prithvi_eudr_local.pt"))
+        logger.info("Fine-tuning complete. Checkpoint: %s", checkpoint_path)
+        return checkpoint_path
+
     # ── Private helpers ────────────────────────────────────────────────────────
 
     def _train_epoch(self, loader: DataLoader, epoch: int) -> float:
@@ -186,12 +279,17 @@ class FineTuner:
             labels = labels.to(self.device)
 
             self.optimizer.zero_grad()
-            with torch.cuda.amp.autocast(enabled=self.device.type == "cuda"):
+            with torch.amp.autocast(device_type=self.device.type,
+                                    enabled=self.device.type == "cuda"):
                 output = self.model(t1.unsqueeze(0) if t1.ndim == 3 else t1,
                                     t2.unsqueeze(0) if t2.ndim == 3 else t2)
-                # BCEWithLogitsLoss works on raw logits before sigmoid
-                # We apply the head without final sigmoid during training
-                loss = self.criterion(output.change_map, labels)
+                pred = output.change_map
+                # Upsample ViT output (14×14) to label resolution (224×224)
+                if pred.shape[-2:] != labels.shape[-2:]:
+                    import torch.nn.functional as F  # noqa: PLC0415
+                    pred = F.interpolate(pred, size=labels.shape[-2:],
+                                        mode="bilinear", align_corners=False)
+                loss = self.criterion(pred, labels)
 
             loss.backward()
             # Gradient clipping for stable LoRA training
