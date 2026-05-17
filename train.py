@@ -1,18 +1,34 @@
 """
-Fine-tune Prithvi-100M on the osapiens Makeathon 2026 challenge data.
+Fine-tune PrithviChangeDetector on the osapiens Makeathon 2026 challenge data.
+
+Model
+-----
+  Dual backbone: Prithvi-100M (NASA ViT, frozen) + ResNet-50 (ImageNet, trainable)
+  Features concatenated at 14×14 patch grid → Progressive decoder → 224×224 change map
+  AEF pixel MLP blended with learned gate (sigmoid(gate)×Prithvi + (1−gate)×AEF)
+
+Loss
+----
+  Noise-robust Symmetric Cross Entropy + Dice (75% Dice weight)
+  Dice directly optimises IoU — the competition metric
+  Symmetric CE is robust to wrong RADD/GLAD weak labels
+  Label smoothing (eps=0.05) prevents overconfidence on noisy positives
+  pos_weight=2.0 balances FP/FN cost without aggressively chasing recall
 
 Usage
 -----
-    # Default: 10 epochs, all label sources
-    python train.py
+    # Phase 1: LoRA only, AEF embeddings as training signal
+    python train.py --epochs 15 --lr 3e-4 --patches-per-tile 32 --aef-embed-dim 64
 
-    # Resume interrupted training from last epoch checkpoint
-    python train.py --resume
+    # Phase 2: unfreeze last 2 Prithvi blocks, lower lr
+    python train.py --epochs 10 --lr 1e-4 --unfreeze-blocks 2 --aef-embed-dim 64 \\
+                    --output checkpoints/aef_phase2.pt
+
+    # Resume interrupted training
+    python train.py --resume --aef-embed-dim 64 --output checkpoints/aef_phase1.pt
 
     # Custom
-    python train.py --epochs 15 --batch-size 8
-    python train.py --patch-size 256 --patches-per-tile 32 --lr 5e-5
-    python train.py --output checkpoints/my_run.pt
+    python train.py --epochs 20 --batch-size 8 --patch-size 256 --patches-per-tile 32
 
 Speed notes
 -----------
@@ -57,6 +73,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output", default="checkpoints/prithvi_eudr_local.pt")
     p.add_argument("--no-lora", action="store_true",
                    help="Train full model instead of LoRA adapters only")
+    p.add_argument("--unfreeze-blocks", type=int, default=0, metavar="N",
+                   help="Unfreeze last N backbone transformer blocks in addition to LoRA "
+                        "(0=LoRA only ~1%%, 6=~50%% trainable). Backbone blocks train at "
+                        "10x lower LR to avoid overwriting NASA pre-training.")
+    p.add_argument("--aef-embed-dim", type=int, default=64,
+                   help="AEF embedding dimension (0 to disable AEF fusion)")
     p.add_argument("--resume", action="store_true",
                    help="Resume from the last epoch checkpoint in checkpoints/")
     return p.parse_args()
@@ -110,12 +132,25 @@ def main() -> None:
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # ── Detect AEF embeddings ──────────────────────────────────────────────────
+    aef_dir = data_root / "aef-embeddings" / "train"
+    aef_embed_dim = args.aef_embed_dim
+    if aef_embed_dim > 0 and not (aef_dir.exists() and any(aef_dir.glob("*.tiff"))):
+        log.warning("AEF embeddings not found at %s — disabling AEF fusion", aef_dir)
+        aef_embed_dim = 0
+    log.info("AEF embed dim: %d", aef_embed_dim)
+
     # ── Build model ────────────────────────────────────────────────────────────
-    model = PrithviChangeDetector(freeze_backbone=not args.no_lora)
+    model = PrithviChangeDetector(freeze_backbone=not args.no_lora, aef_embed_dim=aef_embed_dim)
     if not args.no_lora:
         model.apply_lora()
-        lora_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        log.info("LoRA adapters active — trainable params: %s", f"{lora_params:,}")
+        if args.unfreeze_blocks > 0:
+            model.unfreeze_last_blocks(args.unfreeze_blocks)
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total     = sum(p.numel() for p in model.parameters())
+    log.info("Trainable params: %s / %s  (%.1f%%)", f"{trainable:,}", f"{total:,}",
+             100 * trainable / total)
 
     tuner = FineTuner(model, learning_rate=args.lr)
 
@@ -146,8 +181,25 @@ def main() -> None:
         patch_size=args.patch_size,
         patches_per_tile=args.patches_per_tile,
         augment=True,
+        aef_embed_dim=aef_embed_dim,
     )
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, drop_last=False)
+    def _collate(batch):
+        """Custom collate that handles None AEF tensors (tiles missing embeddings)."""
+        from torch.utils.data.dataloader import default_collate
+        t1s, t2s, labels, specs, aef_t1s, aef_t2s = zip(*batch)
+        out = list(default_collate(list(zip(t1s, t2s, labels, specs))))
+        # AEF: if ANY sample in the batch lacks AEF, drop AEF for the whole batch
+        if all(a is not None for a in aef_t1s):
+            import torch as _torch
+            out.append(_torch.stack(list(aef_t1s)))
+            out.append(_torch.stack(list(aef_t2s)))
+        else:
+            out.append(None)
+            out.append(None)
+        return out
+
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True,
+                        drop_last=False, collate_fn=_collate)
 
     # ── Training loop with per-epoch checkpointing ────────────────────────────
     log.info("Training epochs %d–%d …", start_epoch, args.epochs)

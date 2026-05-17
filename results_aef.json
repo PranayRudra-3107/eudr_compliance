@@ -1,0 +1,211 @@
+{
+  "per_tile": {
+    "47QMB_0_8": {
+      "iou": 0.0132,
+      "f1": 0.0261,
+      "precision": 0.0132,
+      "recall": 1.0,
+      "accuracy": 0.0132,
+      "tp": 13203,
+      "fp": 984629,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 1.32
+    },
+    "48PWV_7_8": {
+      "iou": 0.5265,
+      "f1": 0.6898,
+      "precision": 0.5265,
+      "recall": 1.0,
+      "accuracy": 0.5265,
+      "tp": 532865,
+      "fp": 479171,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 52.65
+    },
+    "48PUT_0_8": {
+      "iou": 0.1123,
+      "f1": 0.2019,
+      "precision": 0.1123,
+      "recall": 1.0,
+      "accuracy": 0.1123,
+      "tp": 114315,
+      "fp": 903757,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 11.23
+    },
+    "48QWD_2_2": {
+      "iou": 0.1802,
+      "f1": 0.3054,
+      "precision": 0.1802,
+      "recall": 1.0,
+      "accuracy": 0.1802,
+      "tp": 181480,
+      "fp": 825532,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 18.02
+    },
+    "48PXC_7_7": {
+      "iou": 0.1657,
+      "f1": 0.2843,
+      "precision": 0.1657,
+      "recall": 1.0,
+      "accuracy": 0.1657,
+      "tp": 171053,
+      "fp": 861203,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 16.57
+    },
+    "48PYB_3_6": {
+      "error": "tuple index out of range"
+    },
+    "47QQV_2_4": {
+      "error": "tuple index out of range"
+    },
+    "48QVE_3_0": {
+      "iou": 0.1878,
+      "f1": 0.3162,
+      "precision": 0.1878,
+      "recall": 1.0,
+      "accuracy": 0.1878,
+      "tp": 190801,
+      "fp": 825263,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 18.78
+    },
+    "18NXH_6_8": {
+      "iou": 0.3972,
+      "f1": 0.5686,
+      "precision": 0.3972,
+      "recall": 1.0,
+      "accuracy": 0.3972,
+      "tp": 398802,
+      "fp": 605202,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 39.72
+    },
+    "18NWG_6_6": {
+      "iou": 0.4882,
+      "f1": 0.6561,
+      "precision": 0.4882,
+      "recall": 1.0,
+      "accuracy": 0.4882,
+      "tp": 490109,
+      "fp": 513895,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 48.82
+    },
+    "18NWJ_8_9": {
+      "iou": 0.1178,
+      "f1": 0.2108,
+      "precision": 0.1178,
+      "recall": 1.0,
+      "accuracy": 0.1178,
+      "tp": 118276,
+      "fp": 885728,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 11.78
+    },
+    "18NXJ_7_6": {
+      "iou": 0.0329,
+      "f1": 0.0637,
+      "precision": 0.0329,
+      "recall": 1.0,
+      "accuracy": 0.0329,
+      "tp": 33152,
+      "fp": 974864,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 3.29
+    },
+    "18NWH_1_4": {
+      "iou": 0.0531,
+      "f1": 0.1009,
+      "precision": 0.0531,
+      "recall": 1.0,
+      "accuracy": 0.0531,
+      "tp": 53339,
+      "fp": 950665,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 5.31
+    },
+    "18NYH_9_9": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.0,
+      "tp": 0,
+      "fp": 24,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 0.0
+    },
+    "19NBD_4_4": {
+      "iou": 0.1337,
+      "f1": 0.2359,
+      "precision": 0.1337,
+      "recall": 1.0,
+      "accuracy": 0.1337,
+      "tp": 135309,
+      "fp": 876727,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 13.37
+    },
+    "18NWM_9_4": {
+      "iou": 0.0065,
+      "f1": 0.0129,
+      "precision": 0.0065,
+      "recall": 1.0,
+      "accuracy": 0.0065,
+      "tp": 13,
+      "fp": 1995,
+      "fn": 0,
+      "tn": 0,
+      "pred_positive_pct": 100.0,
+      "gt_positive_pct": 0.65
+    }
+  },
+  "aggregate": {
+    "iou": 0.1725,
+    "f1": 0.2623,
+    "precision": 0.1725,
+    "recall": 0.9286,
+    "accuracy": 0.1725
+  },
+  "config": {
+    "threshold": 0.45,
+    "label_sources": [
+      "radd",
+      "gladl",
+      "glads2"
+    ],
+    "temporal": false,
+    "aef_embed_dim": 64,
+    "baseline_year": 2020,
+    "current_year": 2023
+  }
+}

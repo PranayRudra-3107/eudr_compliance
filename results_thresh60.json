@@ -1,0 +1,211 @@
+{
+  "per_tile": {
+    "47QMB_0_8": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.9868,
+      "tp": 0,
+      "fp": 0,
+      "fn": 13203,
+      "tn": 984629,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 1.32
+    },
+    "48PWV_7_8": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.4735,
+      "tp": 0,
+      "fp": 0,
+      "fn": 532865,
+      "tn": 479171,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 52.65
+    },
+    "48PUT_0_8": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8877,
+      "tp": 0,
+      "fp": 0,
+      "fn": 114315,
+      "tn": 903757,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 11.23
+    },
+    "48QWD_2_2": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8198,
+      "tp": 0,
+      "fp": 0,
+      "fn": 181480,
+      "tn": 825532,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 18.02
+    },
+    "48PXC_7_7": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8343,
+      "tp": 0,
+      "fp": 0,
+      "fn": 171053,
+      "tn": 861203,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 16.57
+    },
+    "48PYB_3_6": {
+      "error": "tuple index out of range"
+    },
+    "47QQV_2_4": {
+      "error": "tuple index out of range"
+    },
+    "48QVE_3_0": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8122,
+      "tp": 0,
+      "fp": 0,
+      "fn": 190801,
+      "tn": 825263,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 18.78
+    },
+    "18NXH_6_8": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.6028,
+      "tp": 0,
+      "fp": 0,
+      "fn": 398802,
+      "tn": 605202,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 39.72
+    },
+    "18NWG_6_6": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.5118,
+      "tp": 0,
+      "fp": 0,
+      "fn": 490109,
+      "tn": 513895,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 48.82
+    },
+    "18NWJ_8_9": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8822,
+      "tp": 0,
+      "fp": 0,
+      "fn": 118276,
+      "tn": 885728,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 11.78
+    },
+    "18NXJ_7_6": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.9671,
+      "tp": 0,
+      "fp": 0,
+      "fn": 33152,
+      "tn": 974864,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 3.29
+    },
+    "18NWH_1_4": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.9469,
+      "tp": 0,
+      "fp": 0,
+      "fn": 53339,
+      "tn": 950665,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 5.31
+    },
+    "18NYH_9_9": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 1.0,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "tn": 24,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 0.0
+    },
+    "19NBD_4_4": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.8663,
+      "tp": 0,
+      "fp": 0,
+      "fn": 135309,
+      "tn": 876727,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 13.37
+    },
+    "18NWM_9_4": {
+      "iou": 0.0,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.9935,
+      "tp": 0,
+      "fp": 0,
+      "fn": 13,
+      "tn": 1995,
+      "pred_positive_pct": 0.0,
+      "gt_positive_pct": 0.65
+    }
+  },
+  "aggregate": {
+    "iou": 0.0,
+    "f1": 0.0,
+    "precision": 0.0,
+    "recall": 0.0,
+    "accuracy": 0.8275
+  },
+  "config": {
+    "threshold": 0.6,
+    "label_sources": [
+      "radd",
+      "gladl",
+      "glads2"
+    ],
+    "temporal": false,
+    "aef_embed_dim": 64,
+    "baseline_year": 2020,
+    "current_year": 2023
+  }
+}

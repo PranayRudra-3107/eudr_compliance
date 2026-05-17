@@ -54,6 +54,7 @@ def get_system() -> EUDRComplianceSystem:
             lazy_load=True,
             local_data_dir=local_dir,
             aef_embed_dim=aef_dim,
+            lora_checkpoint=str(settings.lora_checkpoint) if settings.lora_checkpoint else None,
         )
     return _system
 

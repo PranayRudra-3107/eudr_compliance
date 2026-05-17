@@ -3,21 +3,33 @@ Quantitative accuracy evaluation against the challenge weak labels.
 
 Runs inference on all 16 train tiles, compares the predicted binary
 deforestation mask against the unioned RADD + GLAD-L + GLAD-S2 labels,
-and reports pixel-level and polygon-level metrics.
+and reports pixel-level metrics.
 
 Pixel metrics  (at tile native 10 m resolution):
-    IoU       = TP / (TP + FP + FN)          Jaccard index
+    IoU       = TP / (TP + FP + FN)          Jaccard index — primary metric
     F1        = 2×TP / (2×TP + FP + FN)      harmonic mean of P and R
     Precision = TP / (TP + FP)
     Recall    = TP / (TP + FN)
 
+NOTE: Always pass --checkpoint to evaluate your trained model.
+      Without it, the untrained base Prithvi weights are used (IoU ~0.17).
+
 Usage
 -----
-    python evaluate.py                         # default: train split, threshold 0.35
-    python evaluate.py --threshold 0.30        # softer threshold
-    python evaluate.py --no-temporal           # single-pass inference (faster)
-    python evaluate.py --label-source radd     # evaluate against one source only
-    python evaluate.py --out results.json      # save metrics to JSON
+    # Evaluate trained model (fast, single-pass)
+    python evaluate.py --checkpoint checkpoints/aef_v3.pt --no-temporal
+
+    # With temporal scan (slower, higher IoU)
+    python evaluate.py --checkpoint checkpoints/aef_v3.pt
+
+    # Tune threshold without retraining
+    python evaluate.py --checkpoint checkpoints/aef_v3.pt --threshold 0.45 --no-temporal
+
+    # Evaluate against a single label source
+    python evaluate.py --checkpoint checkpoints/aef_v3.pt --label-source radd --no-temporal
+
+    # Save metrics to JSON
+    python evaluate.py --checkpoint checkpoints/aef_v3.pt --no-temporal --out results.json
 """
 from __future__ import annotations
 
@@ -42,7 +54,7 @@ log = logging.getLogger(__name__)
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 DEFAULT_DATA_DIR  = "./data/makeathon-challenge"
-DEFAULT_THRESHOLD = 0.35
+DEFAULT_THRESHOLD = 0.45
 DEFAULT_AEF_DIM   = 64
 
 
@@ -198,6 +210,7 @@ def run_tile_inference(
     aef_base  = raw.get("aef_baseline")
 
     if temporal:
+        import cv2
         change_maps: dict[int, np.ndarray] = {}
         for yr in TEMPORAL_YEARS:
             try:
@@ -212,6 +225,10 @@ def run_tile_inference(
                     aef_base, r.get("aef_current"), aef_embed_dim, device,
                     mc_passes=0,
                 )
+                # Normalise every year's map to the canonical tile resolution
+                # before stacking — different years can return different array shapes
+                if cm.shape != (tile_h, tile_w):
+                    cm = cv2.resize(cm, (tile_w, tile_h), interpolation=cv2.INTER_LINEAR)
                 change_maps[yr] = cm
             except Exception as exc:
                 log.warning("  Year %d failed: %s", yr, exc)
@@ -247,6 +264,7 @@ def run_evaluation(
     baseline_year: int = 2020,
     current_year: int = 2023,
     out_path: str | None = None,
+    checkpoint: str | None = None,
 ) -> dict:
     import torch
     from eudr.acquisition.local_tiles import LocalTileDataAcquisition
@@ -276,7 +294,14 @@ def run_evaluation(
         aef_embed_dim = 0
 
     log.info("Loading models (aef_embed_dim=%d) …", aef_embed_dim)
-    detector    = PrithviChangeDetector(freeze_backbone=True, aef_embed_dim=aef_embed_dim)
+    detector = PrithviChangeDetector(freeze_backbone=True, aef_embed_dim=aef_embed_dim)
+    if checkpoint:
+        import torch
+        state = torch.load(checkpoint, map_location="cpu")
+        detector.load_state_dict(state["model_state_dict"], strict=False)
+        log.info("Loaded checkpoint: %s", checkpoint)
+    else:
+        log.warning("No checkpoint specified — evaluating untrained base model")
     detector.eval()
     device      = detector._device
     preprocessor = GeospatialPreprocessor()
@@ -361,6 +386,7 @@ def _parse_args() -> argparse.Namespace:
                    default=["radd", "gladl", "glads2"],
                    choices=["radd", "gladl", "glads2"],
                    help="Ground-truth sources to union")
+    p.add_argument("--checkpoint", default=None, help="Path to trained .pt checkpoint")
     p.add_argument("--no-aef",      action="store_true")
     p.add_argument("--no-temporal", action="store_true")
     p.add_argument("--baseline-year", default=2020, type=int)
@@ -380,4 +406,5 @@ if __name__ == "__main__":
         baseline_year=args.baseline_year,
         current_year=args.current_year,
         out_path=args.out,
+        checkpoint=args.checkpoint,
     )

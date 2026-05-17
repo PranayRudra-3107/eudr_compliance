@@ -136,6 +136,57 @@
 
     @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
 
+    /* Download button */
+    .dl-btn {
+      display: flex; align-items: center; gap: 7px;
+      width: 100%; padding: 8px 12px; border-radius: 6px;
+      border: 1px solid #388bfd; background: #1f3458;
+      color: #58a6ff; font-size: 12px; font-weight: 600;
+      cursor: pointer; text-decoration: none; transition: all 0.15s;
+    }
+    .dl-btn:hover { background: #2d4a7a; border-color: #58a6ff; }
+    .dl-btn svg { flex-shrink: 0; }
+
+    /* JSON toggle / train log */
+    .example-toggle {
+      margin-top: 8px; width: 100%; padding: 6px 10px;
+      background: transparent; border: 1px solid #30363d; border-radius: 6px;
+      color: #8b949e; font-size: 11px; cursor: pointer; text-align: left;
+      transition: all 0.15s;
+    }
+    .example-toggle:hover { border-color: #58a6ff; color: #c9d1d9; }
+    #example-block {
+      display: none; margin-top: 8px;
+      background: #0d1117; border: 1px solid #21262d; border-radius: 6px;
+      padding: 10px; overflow: auto; max-height: 220px;
+    }
+    #example-block pre {
+      font-size: 10px; line-height: 1.55; color: #c9d1d9;
+      font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+      white-space: pre; margin: 0;
+    }
+
+    /* Train button */
+    .train-btn {
+      display: flex; align-items: center; justify-content: center; gap: 7px;
+      width: 100%; padding: 8px 12px; border-radius: 6px;
+      border: 1px solid #238636; background: #1a3a24;
+      color: #3fb950; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: all 0.15s;
+    }
+    .train-btn:hover:not(:disabled) { background: #2a5436; border-color: #3fb950; }
+    .train-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    #train-log-box {
+      display: none; margin-top: 8px;
+      background: #0d1117; border: 1px solid #21262d; border-radius: 6px;
+      padding: 8px; max-height: 160px; overflow-y: auto;
+      font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+      font-size: 10px; line-height: 1.5; color: #8b949e;
+    }
+    #train-log-box .log-line { margin: 0; }
+    #train-log-box .log-err  { color: #f85149; }
+    #train-log-box .log-ok   { color: #3fb950; }
+
     /* Scrollbar */
     ::-webkit-scrollbar { width: 5px; }
     ::-webkit-scrollbar-track { background: transparent; }
@@ -201,6 +252,32 @@
       <div class="card" id="poly-list-wrap">
         <div class="card-title">Predicted Polygons</div>
         <div id="poly-list"></div>
+      </div>
+
+      <!-- Download & example -->
+      <div class="card">
+        <div class="card-title">Submission Utilities</div>
+        <a class="dl-btn" href="/api/v1/makeathon/summary" download="submission_summary.geojson">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M2.75 14a.75.75 0 0 1 0-1.5h10.5a.75.75 0 0 1 0 1.5H2.75Z"/>
+            <path d="M7.47 10.78a.75.75 0 0 0 1.06 0l3.75-3.75a.75.75 0 0 0-1.06-1.06L8.75 8.44V1.75a.75.75 0 0 0-1.5 0v6.69L4.78 5.97a.75.75 0 0 0-1.06 1.06l3.75 3.75Z"/>
+          </svg>
+          submission_utils
+        </a>
+        <button class="example-toggle" id="json-toggle-btn" onclick="toggleSummaryJSON(this)">▶ View JSON data</button>
+        <div id="example-block"><pre id="summary-json-pre">Loading…</pre></div>
+      </div>
+
+      <!-- Train Model -->
+      <div class="card">
+        <div class="card-title">Train Model</div>
+        <button class="train-btn" id="train-btn" onclick="startTraining()">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z"/>
+          </svg>
+          Train → Submit
+        </button>
+        <div id="train-log-box"></div>
       </div>
 
     </div><!-- /sidebar-body -->
@@ -576,6 +653,101 @@ function setSplit(split) {
   document.getElementById('poly-list-wrap').style.display = 'none';
   document.getElementById('map-info').style.display = 'none';
   loadTiles(split);
+}
+
+// ── View JSON data toggle ────────────────────────────────────────────────────
+async function toggleSummaryJSON(btn) {
+  const block = document.getElementById('example-block');
+  const open  = block.style.display === 'block';
+  block.style.display = open ? 'none' : 'block';
+  btn.textContent = (open ? '▶' : '▼') + ' View JSON data';
+  if (!open) {
+    const pre = document.getElementById('summary-json-pre');
+    pre.textContent = 'Loading…';
+    try {
+      const resp = await fetch('/api/v1/makeathon/summary');
+      const data = await resp.json();
+      pre.textContent = JSON.stringify(data, null, 2);
+    } catch(e) {
+      pre.textContent = 'Error loading summary: ' + e.message;
+    }
+  }
+}
+
+// ── Training pipeline ─────────────────────────────────────────────────────────
+let _trainPollTimer = null;
+let _trainLogCursor = 0;
+
+async function startTraining() {
+  const btn    = document.getElementById('train-btn');
+  const logBox = document.getElementById('train-log-box');
+  btn.disabled = true;
+  btn.innerHTML = '⏳ Training…';
+  logBox.style.display = 'block';
+  logBox.innerHTML = '';
+  _trainLogCursor = 0;
+
+  try {
+    const resp = await fetch('/api/v1/makeathon/train', { method: 'POST' });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      appendLog('[error] ' + txt, 'err');
+      resetTrainBtn();
+      return;
+    }
+  } catch(e) {
+    appendLog('[error] ' + e.message, 'err');
+    resetTrainBtn();
+    return;
+  }
+
+  _trainPollTimer = setInterval(pollTrainingStatus, 500);
+}
+
+async function pollTrainingStatus() {
+  try {
+    const resp = await fetch(`/api/v1/makeathon/train/status?since=${_trainLogCursor}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    data.lines.forEach(line => appendLog(line));
+    _trainLogCursor = data.total;
+
+    if (data.status === 'done') {
+      clearInterval(_trainPollTimer);
+      appendLog('[pipeline] ✓ Training complete.', 'ok');
+      resetTrainBtn();
+      // Reload summary JSON if the panel is open
+      if (document.getElementById('example-block').style.display === 'block') {
+        const pre = document.getElementById('summary-json-pre');
+        const r = await fetch('/api/v1/makeathon/summary');
+        pre.textContent = JSON.stringify(await r.json(), null, 2);
+      }
+      // Reload metrics + predictions
+      await loadMetrics();
+      if (selectedTile) await loadPrediction(selectedTile);
+    } else if (data.status === 'error') {
+      clearInterval(_trainPollTimer);
+      appendLog('[pipeline] ✗ Pipeline failed.', 'err');
+      resetTrainBtn();
+    }
+  } catch(e) { /* network glitch — keep polling */ }
+}
+
+function appendLog(line, cls) {
+  const box = document.getElementById('train-log-box');
+  const p   = document.createElement('p');
+  p.className = 'log-line' + (cls ? ' log-' + cls : '');
+  p.textContent = line;
+  box.appendChild(p);
+  box.scrollTop = box.scrollHeight;
+}
+
+function resetTrainBtn() {
+  const btn = document.getElementById('train-btn');
+  btn.disabled = false;
+  btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+    <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z"/>
+  </svg> Train → Submit`;
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────

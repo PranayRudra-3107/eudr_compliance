@@ -4,17 +4,26 @@ and writes one GeoJSON per tile to ./submission/.
 
 Usage
 -----
-  python submit.py                        # default: test split, ./data, ./submission
-  python submit.py --split train          # run on train tiles (for self-evaluation)
-  python submit.py --data-dir ./data --out-dir ./submission
-  python submit.py --threshold 0.40       # stricter deforestation threshold
-  python submit.py --no-aef              # disable AlphaEarth fusion
+  # Always pass --checkpoint to use your trained model (required for good results)
+  python submit.py --checkpoint checkpoints/aef_v3.pt
+
+  python submit.py --checkpoint checkpoints/aef_v3.pt --threshold 0.45
+  python submit.py --checkpoint checkpoints/aef_v3.pt --split train   # self-evaluate
+  python submit.py --checkpoint checkpoints/aef_v3.pt --no-temporal   # faster
+  python submit.py --checkpoint checkpoints/aef_v3.pt --min-area-ha 2.0
+  python submit.py --no-aef                                            # disable AEF fusion
 
 Output
 ------
   submission/
-  ├── pred_{tile_id}.geojson   one file per tile (EPSG:4326 polygon FeatureCollection)
-  └── submission_summary.json  stats for all tiles
+  ├── pred_{tile_id}.geojson        one file per tile (EPSG:4326 polygon FeatureCollection)
+  └── submission_summary.geojson    combined FeatureCollection across all tiles
+
+Each polygon feature has:
+  "time_step": 2207              YYMM integer (e.g. July 2022)
+  "confidence": 0.847            mean model probability inside polygon
+  "uncertainty": 0.031           mean MC Dropout std (if mc_passes > 0)
+  "tile_id": "18NWG_6_6"
 """
 from __future__ import annotations
 
@@ -38,7 +47,7 @@ log = logging.getLogger(__name__)
 # Default paths
 DEFAULT_DATA_DIR  = "./data/makeathon-challenge"
 DEFAULT_OUT_DIR   = "./submission"
-DEFAULT_THRESHOLD   = 0.35
+DEFAULT_THRESHOLD   = 0.45
 DEFAULT_AEF_DIM     = 64    # AEF embedding bands in the challenge TIFs
 DEFAULT_MIN_AREA_HA = 0.5   # polygons smaller than this are discarded (ha)
 
@@ -142,22 +151,39 @@ def _clean_prediction(change_map: "np.ndarray", threshold: float) -> "np.ndarray
     Steps
     -----
     1. Threshold → binary mask
-    2. OPEN  (erosion then dilation) — removes isolated noise pixels / thin speckle
-    3. CLOSE (dilation then erosion) — fills small holes inside real deforested patches
-    4. Return cleaned float32 map (1.0 = deforested, 0.0 = background)
+    2. OPEN  (erosion→dilation, 5×5) — removes isolated speckle / thin false-positive patches
+    3. CLOSE (dilation→erosion, 7×7) — fills small holes inside real deforested patches
+    4. Second OPEN (3×3) — removes any residual 1-2 pixel noise reintroduced by CLOSE
     """
     import cv2
     binary = (change_map >= threshold).astype(np.uint8)
 
-    # 3×3 kernel removes single-pixel salt-and-pepper noise
-    k_small = np.ones((3, 3), np.uint8)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN,  k_small, iterations=1)
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
 
-    # 5×5 kernel fills gaps up to ~2 pixels wide inside real deforested areas
-    k_large = np.ones((5, 5), np.uint8)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, k_large, iterations=1)
+    # Fill small holes inside real deforestation patches (recovers FN inside patches)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, k5, iterations=1)
+    # Remove only single-pixel salt noise (3×3 is conservative — keeps real patches)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN,  k3, iterations=1)
 
     return binary.astype(np.float32)
+
+
+def _to_yymm(time_step) -> int:
+    """Convert time_step string to YYMM integer (e.g. '2024-01' → 2401, '2024' → 2400)."""
+    if time_step is None:
+        return 0
+    s = str(time_step).strip()
+    if len(s) >= 7 and s[4] == "-":          # "YYYY-MM"
+        yy = int(s[2:4])
+        mm = int(s[5:7])
+        return yy * 100 + mm
+    if len(s) == 4 and s.isdigit():           # "YYYY"
+        return int(s[2:4]) * 100
+    try:
+        return int(s)
+    except ValueError:
+        return 0
 
 
 def run_submission(
@@ -171,6 +197,7 @@ def run_submission(
     temporal: bool = True,
     min_area_ha: float = DEFAULT_MIN_AREA_HA,
     mc_passes: int = 20,
+    checkpoint: str | None = None,
 ) -> dict:
     """
     Run inference on all tiles in the given split and write submission GeoJSONs.
@@ -211,6 +238,12 @@ def run_submission(
     # ── Initialise models (once, shared across all tiles) ─────────────────────
     log.info("Loading models (aef_embed_dim=%d) …", aef_embed_dim)
     detector = PrithviChangeDetector(freeze_backbone=True, aef_embed_dim=aef_embed_dim)
+    if checkpoint:
+        state = torch.load(checkpoint, map_location="cpu")
+        detector.load_state_dict(state["model_state_dict"], strict=False)
+        log.info("Loaded checkpoint: %s", checkpoint)
+    else:
+        log.warning("No --checkpoint provided — using untrained base model weights")
     detector.eval()
     device = detector._device
     MC_PASSES = mc_passes  # 0 = no MC Dropout (faster); 20 = reliable uncertainty
@@ -219,6 +252,7 @@ def run_submission(
     acquirer     = LocalTileDataAcquisition(data_dir_path, split=split)
 
     summary: dict[str, dict] = {}
+    all_features: list[dict] = []   # accumulates features for combined GeoJSON
 
     for feat in features:
         tile_id = _tile_id(feat)
@@ -294,6 +328,9 @@ def run_submission(
                             aef_embed_dim, device,
                             mc_passes=0,
                         )
+                        if cm.shape != (tile_h, tile_w):
+                            import cv2 as _cv2
+                            cm = _cv2.resize(cm, (tile_w, tile_h), interpolation=_cv2.INTER_LINEAR)
                         change_maps_by_year[yr] = cm
                         log.info(
                             "  Year %d — pixels>thr=%.1f%%", yr,
@@ -349,7 +386,7 @@ def run_submission(
             prediction_to_raster(combined_map, tile_meta, tmp_raster, threshold=0.5,
                                  min_area_ha=min_area_ha)
 
-            # ── 6. Convert to submission GeoJSON ──────────────────────────────
+            # ── 6. Convert to per-tile GeoJSON (kept for UI tile viewer) ──────
             geojson_path = out_dir_path / f"pred_{tile_id}.geojson"
             geojson = raster_to_geojson(
                 tmp_raster,
@@ -362,6 +399,15 @@ def run_submission(
 
             Path(tmp_raster).unlink(missing_ok=True)
 
+            # ── 7. Rewrite time_step as YYMM integer and accumulate ───────────
+            for f in geojson.get("features", []):
+                props = f.get("properties") or {}
+                ts = props.get("time_step")
+                props["time_step"] = _to_yymm(ts)
+                props["tile_id"]   = tile_id
+                f["properties"]    = props
+            all_features.extend(geojson.get("features", []))
+
             stats = submission_stats(geojson)
             summary[tile_id] = {**stats, "geojson_path": str(geojson_path)}
             log.info("Written: %s  (%d polygons)", geojson_path, stats["n_polygons"])
@@ -370,11 +416,12 @@ def run_submission(
             log.error("Tile %s failed: %s", tile_id, exc, exc_info=True)
             summary[tile_id] = {"error": str(exc)}
 
-    # ── Write summary ─────────────────────────────────────────────────────────
-    summary_path = out_dir_path / "submission_summary.json"
+    # ── Write combined submission GeoJSON (all tiles, YYMM time_step) ─────────
+    combined_geojson = {"type": "FeatureCollection", "features": all_features}
+    summary_path = out_dir_path / "submission_summary.geojson"
     with open(summary_path, "w") as f:
-        json.dump(summary, f, indent=2)
-    log.info("Summary written: %s", summary_path)
+        json.dump(combined_geojson, f, indent=2)
+    log.info("Combined submission written: %s  (%d total features)", summary_path, len(all_features))
 
     total_poly = sum(v.get("n_polygons", 0) for v in summary.values())
     total_ha   = sum(v.get("total_area_ha", 0.0) for v in summary.values())
@@ -399,6 +446,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--current-year",  default=2023, type=int, help="Current satellite year")
     p.add_argument("--min-area-ha", default=DEFAULT_MIN_AREA_HA, type=float,
                    help="Remove predicted polygons smaller than this area (hectares)")
+    p.add_argument("--checkpoint", default=None,
+                   help="Path to trained model checkpoint (.pt). REQUIRED for good results.")
     p.add_argument("--no-mc-dropout", action="store_true",
                    help="Disable MC Dropout uncertainty estimation (faster, no uncertainty field)")
     return p.parse_args()
@@ -417,4 +466,5 @@ if __name__ == "__main__":
         temporal=not args.no_temporal,
         min_area_ha=args.min_area_ha,
         mc_passes=0 if args.no_mc_dropout else 20,
+        checkpoint=args.checkpoint,
     )

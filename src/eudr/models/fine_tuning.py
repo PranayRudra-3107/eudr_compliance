@@ -79,12 +79,13 @@ class HansenPatchDataset(Dataset):
     def __len__(self) -> int:
         return len(self.patches)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         baseline, current, mask = self.patches[idx]
         proc = self.preprocessor.prepare(baseline, current)
-        # mask: [H, W] → [1, H, W]  (binary float, matches LocalTileDataset output)
-        label = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0)
-        return proc.t1_tensor.squeeze(0), proc.t2_tensor.squeeze(0), label
+        label = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0)  # [1, H, W]
+        # Provide spectral_change so _train_epoch gets a consistent 4-tuple
+        spec = torch.from_numpy(proc.spectral_change).float()            # [H, W]
+        return proc.t1_tensor.squeeze(0), proc.t2_tensor.squeeze(0), label, spec
 
 
 class FineTuner:
@@ -103,22 +104,56 @@ class FineTuner:
         self,
         model: PrithviChangeDetector,
         learning_rate: float = 1e-4,
+        backbone_lr_scale: float = 0.1,
     ) -> None:
         self.model = model
         self.device = model._device
-        # Only optimise trainable parameters (LoRA adapters + change head)
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        if not trainable:
+
+        # Split trainable parameters into three learning-rate groups:
+        #   1. remaining_head — LoRA adapters + AEF modules + change head  → full lr
+        #   2. cnn_backbone   — ResNet-50 layer3 (ImageNet pretrained)     → 0.3× lr
+        #   3. backbone_params — unfrozen Prithvi ViT blocks (NASA pretrained) → 0.1× lr
+        import re
+        cnn_params, backbone_params, remaining_head = [], [], []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if "cnn_backbone" in name and "lora_" not in name:
+                cnn_params.append(param)
+            elif re.search(r"backbone.*blocks\.\d+\.", name) and "lora_" not in name:
+                backbone_params.append(param)
+            else:
+                remaining_head.append(param)
+
+        if not remaining_head and not cnn_params and not backbone_params:
             raise ValueError(
                 "No trainable parameters found. Call model.apply_lora() before FineTuner."
             )
-        self.optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=1e-4)
-        # Combined BCE + Dice loss:
-        # BCE handles pixel-level class imbalance (pos_weight=10 for rare deforestation pixels)
-        # Dice directly optimises IoU — the competition metric
-        # 50/50 blend gets the best of both
-        _bce = nn.BCELoss()
-        _pos_weight = torch.tensor([10.0]).to(self.device)
+
+        param_groups = [{"params": remaining_head, "lr": learning_rate}]
+        if cnn_params:
+            cnn_lr = learning_rate * 0.3   # CNN adapts faster than frozen ViT blocks
+            param_groups.append({"params": cnn_params, "lr": cnn_lr})
+            logger.info(
+                "CNN backbone: %d params @ lr=%.2e", len(cnn_params), cnn_lr,
+            )
+        if backbone_params:
+            backbone_lr = learning_rate * backbone_lr_scale
+            param_groups.append({"params": backbone_params, "lr": backbone_lr})
+            logger.info(
+                "Unfrozen ViT blocks: %d params @ lr=%.2e", len(backbone_params), backbone_lr,
+            )
+        logger.info("Change head / LoRA: %d params @ lr=%.2e", len(remaining_head), learning_rate)
+        self.optimizer = torch.optim.AdamW(param_groups, weight_decay=1e-4)
+        # Noise-robust loss for weak/noisy labels (RADD+GLAD weak labels can be wrong):
+        # - Forward CE (fCE): standard weighted BCE with pos_weight=5 (reduced from 10 to
+        #   avoid over-penalising FN from possibly-wrong positive labels)
+        # - Reverse CE (rCE): treats pred as the "label" — robust to label noise because
+        #   it does not fully trust the target. Uses detached pred to avoid gradient conflicts.
+        # - Dice: directly optimises IoU on smoothed targets
+        # - Label smoothing (eps=0.05): prevents overconfidence on noisy 1-labels
+        _pos_weight = torch.tensor([2.0]).to(self.device)   # reduced from 10 → 2 (precision-focused)
+        _smooth_eps = 0.05
 
         def _dice_loss(pred: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
             p = pred.view(-1)
@@ -127,14 +162,21 @@ class FineTuner:
             return 1.0 - (2.0 * intersection + smooth) / (p.sum() + t.sum() + smooth)
 
         def _combined_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-            # pred already passed through Sigmoid in change head → use BCELoss (not WithLogits)
-            # Apply pos_weight manually for the BCE term
-            bce = -(
-                _pos_weight * target * torch.log(pred + 1e-6)
-                + (1 - target) * torch.log(1 - pred + 1e-6)
+            # Apply label smoothing: {0,1} → {eps, 1-eps}
+            smooth = target * (1.0 - _smooth_eps) + (1.0 - target) * _smooth_eps
+            # Forward CE with pos_weight
+            fce = -(
+                _pos_weight * smooth * torch.log(pred + 1e-6)
+                + (1.0 - smooth) * torch.log(1.0 - pred + 1e-6)
             ).mean()
-            dice = _dice_loss(pred, target)
-            return 0.5 * bce + 0.5 * dice
+            # Reverse CE: treats pred as pseudo-label — robust to wrong GT labels
+            pred_d = pred.detach().clamp(1e-6, 1.0 - 1e-6)
+            rce = -(
+                pred_d * torch.log(smooth + 1e-6)
+                + (1.0 - pred_d) * torch.log(1.0 - smooth + 1e-6)
+            ).mean()
+            dice = _dice_loss(pred, smooth)
+            return 0.15 * fce + 0.1 * rce + 0.75 * dice
 
         self.criterion = _combined_loss
 
@@ -272,27 +314,43 @@ class FineTuner:
     # ── Private helpers ────────────────────────────────────────────────────────
 
     def _train_epoch(self, loader: DataLoader, epoch: int) -> float:
+        import torch.nn.functional as F  # noqa: PLC0415
         total_loss = 0.0
-        for t1, t2, labels in loader:
-            t1 = t1.to(self.device)
-            t2 = t2.to(self.device)
+        for batch in loader:
+            t1, t2, labels = batch[0], batch[1], batch[2]
+            spec_change = batch[3] if len(batch) > 3 else None
+            # AEF tensors: 5th and 6th items from LocalTileDataset (may be None per sample)
+            aef_t1_raw = batch[4] if len(batch) > 4 else None
+            aef_t2_raw = batch[5] if len(batch) > 5 else None
+
+            t1     = (t1.unsqueeze(0) if t1.ndim == 3 else t1).to(self.device)
+            t2     = (t2.unsqueeze(0) if t2.ndim == 3 else t2).to(self.device)
             labels = labels.to(self.device)
+            if spec_change is not None:
+                spec_change = spec_change.to(self.device)
+
+            # AEF tensors are None when not available for a tile; DataLoader
+            # collates them as a list of None — skip the whole batch in that case
+            aef_t1 = aef_t2 = None
+            if aef_t1_raw is not None and not isinstance(aef_t1_raw, list):
+                try:
+                    aef_t1 = aef_t1_raw.to(self.device)   # [B, D, 224, 224]
+                    aef_t2 = aef_t2_raw.to(self.device)
+                except Exception:
+                    aef_t1 = aef_t2 = None
 
             self.optimizer.zero_grad()
             with torch.amp.autocast(device_type=self.device.type,
                                     enabled=self.device.type == "cuda"):
-                output = self.model(t1.unsqueeze(0) if t1.ndim == 3 else t1,
-                                    t2.unsqueeze(0) if t2.ndim == 3 else t2)
+                output = self.model(t1, t2, ndvi_change=spec_change,
+                                    aef_t1=aef_t1, aef_t2=aef_t2)
                 pred = output.change_map
-                # Upsample ViT output (14×14) to label resolution (224×224)
                 if pred.shape[-2:] != labels.shape[-2:]:
-                    import torch.nn.functional as F  # noqa: PLC0415
                     pred = F.interpolate(pred, size=labels.shape[-2:],
                                         mode="bilinear", align_corners=False)
                 loss = self.criterion(pred, labels)
 
             loss.backward()
-            # Gradient clipping for stable LoRA training
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
             self.optimizer.step()
             total_loss += loss.item()

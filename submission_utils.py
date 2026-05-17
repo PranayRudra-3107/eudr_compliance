@@ -49,7 +49,7 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 # Default probability threshold above which a pixel is flagged as deforestation.
-DEFAULT_THRESHOLD: float = 0.35
+DEFAULT_THRESHOLD: float = 0.45
 
 # Minimum polygon area retained in the submission (hectares).
 DEFAULT_MIN_AREA_HA: float = 0.5

@@ -116,6 +116,21 @@ class GeospatialPreprocessor:
         sar_baseline, sar_current:
             Optional Sentinel-1 arrays [H, W, 2] (VV, VH in dB).
         """
+        # Different-year TIF files for the same tile can have different native
+        # pixel dimensions after reprojection. Resize current to baseline before
+        # any band operations so spectral-index subtractions never broadcast-fail.
+        if current.shape[:2] != baseline.shape[:2]:
+            h, w = baseline.shape[:2]
+            current = cv2.resize(
+                current.astype(np.float32),
+                (w, h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            logger.debug(
+                "Resized current %s → %s to match baseline spatial dims",
+                current.shape[:2], (h, w),
+            )
+
         self._validate(baseline, current)
 
         t1 = self._to_tensor(baseline)
@@ -145,6 +160,11 @@ class GeospatialPreprocessor:
 
         sar_diff: Optional[np.ndarray] = None
         if sar_baseline is not None and sar_current is not None:
+            if sar_current.shape[:2] != sar_baseline.shape[:2]:
+                h, w = sar_baseline.shape[:2]
+                sar_current = cv2.resize(
+                    sar_current.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
+                )
             sar_baseline = self._denoise_sar(sar_baseline)
             sar_current  = self._denoise_sar(sar_current)
             sar_diff = self._sar_difference(sar_baseline, sar_current)

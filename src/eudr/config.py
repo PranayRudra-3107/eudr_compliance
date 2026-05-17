@@ -101,6 +101,13 @@ class Settings(BaseSettings):
         default=64,
         description="AlphaEarth embedding dimensionality. 0 = disable AEF fusion.",
     )
+    lora_checkpoint: Optional[Path] = Field(
+        default=None,
+        description=(
+            "Path to a fine-tuned LoRA checkpoint (.pt). "
+            "Set via LORA_CHECKPOINT env var or leave unset to use base Prithvi weights."
+        ),
+    )
 
     # ── Output ────────────────────────────────────────────────────────────────
     report_output_dir: Path = Field(default=Path("./reports"))

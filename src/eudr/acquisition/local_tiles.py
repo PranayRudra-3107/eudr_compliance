@@ -40,6 +40,49 @@ AEF_EMBED_DIM: int = 64
 
 _YEAR_RE = re.compile(r"_(\d{4})_")
 
+# AEF dequantization constants (from AlphaEarth workshop notebook)
+_AEF_OFFSET: float = 127.0   # uint8 zero-point
+_AEF_SCALE: float  = 127.5   # maps (0,255) → (-1, +1) approximately
+_AEF_POWER: float  = 2.0     # sign-preserving power sharpens distribution tails
+
+# Tree-cover dimensions from AlphaEarth embedding space
+# A16 (index 15) and A23 (index 22) correspond to canopy/tree cover signals
+_AEF_TREE_DIMS: tuple[int, ...] = (15, 22)
+_AEF_TREE_WEIGHT: float = 2.0   # upweight tree-cover dims relative to others
+
+
+def dequantize_aef(emb: np.ndarray) -> np.ndarray:
+    """
+    Dequantize AlphaEarth Foundation embedding from uint8 storage to float32.
+
+    Formula from the AlphaEarth workshop notebook:
+      1. Linear shift+scale: value = (raw - OFFSET) / SCALE  → range ≈ (-1, +1)
+      2. Sign-preserving power: value = sign(v) * |v|^POWER   → sharpens tails
+      3. All-zero pixels (masked/nodata) are replaced with 0.0
+
+    Parameters
+    ----------
+    emb:
+        Raw embedding array [H, W, D] in uint8 or float32 (0–255 range).
+
+    Returns
+    -------
+    Float32 array [H, W, D] in approximately (-1, +1) range, properly dequantized.
+    """
+    raw = emb.astype(np.float32)
+    # Step 1: linear dequantization
+    arr = (raw - _AEF_OFFSET) / _AEF_SCALE          # (-1, +1) approximately
+    # Step 2: sign-preserving power (sharpens the distribution)
+    arr = np.sign(arr) * np.power(np.abs(arr), _AEF_POWER)
+    # Step 3: zero-group masking — pixels where ALL bands were 0 are nodata
+    zero_mask = (emb == 0).all(axis=-1, keepdims=True)   # [H, W, 1]
+    arr = np.where(zero_mask, 0.0, arr)
+    # Step 4: upweight tree-cover embedding dimensions
+    for dim in _AEF_TREE_DIMS:
+        if dim < arr.shape[-1]:
+            arr[..., dim] *= _AEF_TREE_WEIGHT
+    return arr
+
 # S2 Blue band index in the full 12-band TIF (ESA ordering: B1,B2,…)
 # B2 (Blue, 490 nm) is at raw index 1.
 _S2_BLUE_RAW_IDX: int = 1
@@ -415,7 +458,8 @@ class LocalTileDataAcquisition:
             p = aef_dir / f"{tile_id}_{year}{ext}"
             if p.exists():
                 arr = self._read_tif(p)
-                log.info("AEF %d tile=%s: shape=%s", year, tile_id, arr.shape)
+                arr = dequantize_aef(arr)
+                log.info("AEF %d tile=%s: shape=%s (dequantized)", year, tile_id, arr.shape)
                 return arr
 
         # Nearest year fallback
@@ -433,7 +477,8 @@ class LocalTileDataAcquisition:
         best = min(candidates, key=lambda p: abs(_year(p) - year))
         log.info("AEF nearest-year fallback: %s (requested %d)", best.name, year)
         arr = self._read_tif(best)
-        log.info("AEF %d tile=%s: shape=%s", year, tile_id, arr.shape)
+        arr = dequantize_aef(arr)
+        log.info("AEF %d tile=%s: shape=%s (dequantized)", year, tile_id, arr.shape)
         return arr
 
     # ── Weak labels ────────────────────────────────────────────────────────────
